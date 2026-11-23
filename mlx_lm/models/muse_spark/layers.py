@@ -29,15 +29,31 @@ __all__ = [
     "PreciseLayerNorm",
     "PreciseSwiGLU",
     "TransformerBlock",
+    "WINDOW_HEAD_DIMS",
+    "WINDOW_KEY_ALIGN",
+    "WINDOW_QUERY_BLOCK",
     "WeightlessRMSNorm",
+    "gather_own_rows",
+    "on_metal_gpu",
+    "own_rows",
     "residual_gate_coefficients",
     "row_parallel_linear",
+    "sum_own_rows",
+    "windowed_attention",
 ]
 
 # Added to the sum of the top-k router scores.
 _ROUTER_SCORE_EPS = 1e-15
 
 POOLED_TP_MAX_TOKENS = 8
+
+# Queries per call of the windowed attention for many tokens.
+WINDOW_QUERY_BLOCK = 512
+# The first key of each call is a multiple of this, so that the attention kernel
+# sums the keys in the same blocks as one call does.
+WINDOW_KEY_ALIGN = 64
+# The head sizes of MLX's fused attention kernel. Other sizes use one call.
+WINDOW_HEAD_DIMS = (64, 72, 80, 96, 128)
 
 
 class InputScaleRMSNorm(nn.Module):
@@ -51,8 +67,91 @@ class InputScaleRMSNorm(nn.Module):
         return mx.fast.rms_norm(self.weight * x, None, self.eps)
 
 
+def on_metal_gpu() -> bool:
+    # The window blocks and the token split were checked bit-identical on Metal
+    # GPUs only. On the CPU, some ops give other results for fewer rows.
+    return mx.default_device() == mx.gpu and mx.metal.is_available()
+
+
+def own_rows(x: mx.array, group: mx.distributed.Group) -> mx.array:
+    """The rows of this rank (2 ranks only): [r * m, (r + 1) * m) with
+    m = len(x) // 2, then the last row if len(x) is odd. Both ranks keep it."""
+    m, r = x.shape[0] // 2, group.rank()
+    own = x[r * m : (r + 1) * m]
+    return mx.concatenate([own, x[2 * m :]]) if x.shape[0] > 2 * m else own
+
+
+def sum_own_rows(x: mx.array, group: mx.distributed.Group) -> mx.array:
+    """all_sum(x)[own rows]. Each rank sends only the rows of the other rank."""
+    m, r = x.shape[0] // 2, group.rank()
+    peer = mx.distributed.all_gather(x[(1 - r) * m : (2 - r) * m], group=group)
+    # The same add as all_sum: with 2 ranks the order does not matter.
+    own = x[r * m : (r + 1) * m] + peer[(1 - r) * m : (2 - r) * m]
+    if x.shape[0] == 2 * m:
+        return own
+    tail = mx.distributed.all_sum(x[2 * m :], group=group)
+    return mx.concatenate([own, tail])
+
+
+def gather_own_rows(x: mx.array, group: mx.distributed.Group, rows: int) -> mx.array:
+    """All `rows` rows from the rows of each rank (see own_rows)."""
+    m = rows // 2
+    full = mx.distributed.all_gather(x[:m], group=group)
+    return mx.concatenate([full, x[m:]]) if rows > 2 * m else full
+
+
+def windowed_attention(
+    queries: mx.array,
+    keys: mx.array,
+    values: mx.array,
+    *,
+    cache: Any,
+    scale: float,
+    mask: mx.array | str | None,
+    window: int,
+) -> mx.array:
+    """Attention of a sliding layer. With a mask array, each block of queries
+    reads only the keys in its window. The result is the same as one call only
+    with MLX's fused attention kernel (WINDOW_HEAD_DIMS)."""
+    L = queries.shape[2]
+    if (
+        not isinstance(mask, mx.array)
+        or L <= WINDOW_QUERY_BLOCK
+        or queries.shape[-1] not in WINDOW_HEAD_DIMS
+        or hasattr(cache, "bits")
+        # Padded queries see no keys: their output depends on the keys of the call.
+        or hasattr(cache, "left_padding")
+        or not on_metal_gpu()
+    ):
+        return scaled_dot_product_attention(
+            queries, keys, values, cache=cache, scale=scale, mask=mask
+        )
+    # The keys before the first query.
+    start = keys.shape[2] - L
+    # Blocks of equal size, so that no block is small.
+    n = (L + WINDOW_QUERY_BLOCK - 1) // WINDOW_QUERY_BLOCK
+    block = (L + n - 1) // n
+    outputs = []
+    for s in range(0, L, block):
+        e = min(L, s + block)
+        k0 = max(0, start + s - window + 1)
+        k0 = k0 // WINDOW_KEY_ALIGN * WINDOW_KEY_ALIGN
+        k1 = start + e
+        outputs.append(
+            scaled_dot_product_attention(
+                queries[:, :, s:e],
+                keys[:, :, k0:k1],
+                values[:, :, k0:k1],
+                cache=cache,
+                scale=scale,
+                mask=mask[..., s:e, k0:k1],
+            )
+        )
+    return mx.concatenate(outputs, axis=2)
+
+
 class Attention(nn.Module):
-    def __init__(self, args: TextArgs, *, use_rope: bool):
+    def __init__(self, args: TextArgs, *, use_rope: bool, use_sliding: bool):
         super().__init__()
 
         dim = args.hidden_size
@@ -71,6 +170,7 @@ class Attention(nn.Module):
         )
         self.o_proj = nn.Linear(n_heads * head_dim, dim, bias=False)
 
+        self.window = args.sliding_window if use_sliding else None
         self.use_rope = use_rope
         if use_rope:
             self.rope = nn.RoPE(head_dim, traditional=True, base=args.rope_theta)
@@ -81,6 +181,15 @@ class Attention(nn.Module):
         mask: mx.array | None = None,
         cache: Any | None = None,
     ) -> mx.array:
+        return self.o_proj(self.attend(x, mask, cache))
+
+    def attend(
+        self,
+        x: mx.array,
+        mask: mx.array | None = None,
+        cache: Any | None = None,
+    ) -> mx.array:
+        """The attention before o_proj."""
         B, L, _ = x.shape
 
         q_dim = self.n_heads * self.head_dim
@@ -111,11 +220,22 @@ class Attention(nn.Module):
         if cache is not None:
             keys, values = cache.update_and_fetch(keys, values)
 
-        output = scaled_dot_product_attention(
-            queries, keys, values, cache=cache, scale=self.scale, mask=mask
-        )
+        if self.window is None:
+            output = scaled_dot_product_attention(
+                queries, keys, values, cache=cache, scale=self.scale, mask=mask
+            )
+        else:
+            output = windowed_attention(
+                queries,
+                keys,
+                values,
+                cache=cache,
+                scale=self.scale,
+                mask=mask,
+                window=self.window,
+            )
 
-        return self.o_proj(rms_norm_sigmoid_gate(output, gate, eps=self.eps))
+        return rms_norm_sigmoid_gate(output, gate, eps=self.eps)
 
 
 class MoEGate(nn.Module):
@@ -214,6 +334,28 @@ class MoE(nn.Module):
             else self.post_expert_proj(h)
         )
 
+    def split_rows(
+        self, x: mx.array, group: mx.distributed.Group, rows: int
+    ) -> mx.array:
+        """__call__ for this rank's rows (see own_rows) of a chunk of `rows` rows."""
+        # The fp32 router can give other results on half of the rows (other
+        # matmul kernel), so it runs on `rows` rows. The zero rows are not used.
+        pad = mx.zeros((rows - x.shape[0], x.shape[-1]), dtype=x.dtype)
+        logits = mx.concatenate([x, pad]).astype(mx.float32) @ self.gate.weight.T
+        inds, weights = expert_routing(
+            logits[: x.shape[0]],
+            self.gate.e_score_correction_bias,
+            top_k=self.top_k,
+            multiplier=self.router_multiplier,
+            score_eps=self.score_eps,
+            route_scale=self.route_scale,
+        )
+        h = gather_own_rows(self.pre_expert_norm(self.pre_expert_proj(x)), group, rows)
+        h = sum_own_rows(self.experts(h, gather_own_rows(inds, group, rows)), group)
+        norm = self.experts.post_expert_norm
+        h = post_expert_norm_combine(h, weights, norm_weight=norm.weight, eps=norm.eps)
+        return self.post_expert_proj(h)
+
 
 def residual_gate_coefficients(
     gate: mx.array, *, temperature: float = 0.3, eps: float = 1e-3
@@ -234,7 +376,7 @@ class TransformerBlock(nn.Module):
         self.post_norm_eps = args.post_norm_eps
 
         self.input_layernorm = nn.RMSNorm(dim, eps=args.rms_norm_eps)
-        self.self_attn = Attention(args, use_rope=use_rope)
+        self.self_attn = Attention(args, use_rope=use_rope, use_sliding=use_sliding)
         self.pre_feedforward_layernorm = nn.RMSNorm(dim, eps=args.rms_norm_eps)
         self.mlp = MoE(args)
         self.post_feedforward_layernorm = InputScaleRMSNorm(dim, eps=args.post_norm_eps)
@@ -255,8 +397,12 @@ class TransformerBlock(nn.Module):
     ) -> tuple[mx.array, mx.array | None]:
         if attn_input is None:
             attn_input = self.input_layernorm(x).astype(mx.bfloat16)
-        r = self.self_attn(attn_input, mask, cache)
-        h, ffn_input = norm_add_norm(
+        h, ffn_input = self.add_attention(self.self_attn(attn_input, mask, cache), x)
+        return self.add_ffn(self.mlp(ffn_input), h, next_norm)
+
+    def add_attention(self, r: mx.array, x: mx.array) -> tuple[mx.array, mx.array]:
+        """The stream after the attention output r, and the MoE input."""
+        return norm_add_norm(
             r,
             x,
             alpha=self.add_attn_alpha,
@@ -265,7 +411,11 @@ class TransformerBlock(nn.Module):
             post_eps=self.post_norm_eps,
             next_norm=self.pre_feedforward_layernorm,
         )
-        r = self.mlp(ffn_input)
+
+    def add_ffn(
+        self, r: mx.array, h: mx.array, next_norm: nn.Module | None
+    ) -> tuple[mx.array, mx.array | None]:
+        """The stream after the MoE output r, and the next block's input."""
         return norm_add_norm(
             r,
             h,
@@ -275,6 +425,31 @@ class TransformerBlock(nn.Module):
             post_eps=self.post_feedforward_layernorm.eps,
             next_norm=next_norm,
         )
+
+    def split_rows(
+        self,
+        x: mx.array,
+        *,
+        mask: mx.array | str | None,
+        cache: Any,
+        attn_input: mx.array,
+        next_norm: nn.Module | None,
+        rows: int,
+    ) -> tuple[mx.array, mx.array | None]:
+        """__call__ where x has this rank's rows of the stream (see own_rows)
+        and attn_input all `rows` rows."""
+        group = self.mlp.sharding_group
+        # This rank's part of o_proj, summed for this rank's rows only.
+        r = self.self_attn.attend(attn_input, mask, cache)
+        r = r @ self.self_attn.o_proj.weight.T
+        r = sum_own_rows(r.reshape(rows, -1), group)
+        h, ffn_input = self.add_attention(r, x)
+        r = self.mlp.split_rows(ffn_input, group, rows)
+        h, next_input = self.add_ffn(r, h, next_norm)
+        if next_input is not None:
+            next_input = gather_own_rows(next_input, group, rows)
+            next_input = next_input.reshape(attn_input.shape)
+        return h, next_input
 
 
 class WeightlessRMSNorm(nn.Module):

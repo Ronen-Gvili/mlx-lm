@@ -5,7 +5,7 @@ from typing import Any, Callable
 
 import mlx.core as mx
 from mlx import nn
-from mlx.nn.layers.distributed import shard_linear
+from mlx.nn.layers.distributed import ShardedToAllLinear, shard_linear
 
 from mlx_lm.layers.attention import create_attention_mask
 from mlx_lm.layers.common import splice
@@ -14,7 +14,13 @@ from mlx_lm.models.cache import KVCache, RotatingKVCache
 from mlx_lm.models.muse_spark import checkpoint
 from mlx_lm.models.muse_spark.config import ModelArgs, TextArgs
 from mlx_lm.models.muse_spark.kernels import pre_norm
-from mlx_lm.models.muse_spark.layers import TransformerBlock, WeightlessRMSNorm
+from mlx_lm.models.muse_spark.layers import (
+    TransformerBlock,
+    WeightlessRMSNorm,
+    gather_own_rows,
+    on_metal_gpu,
+    own_rows,
+)
 from mlx_lm.models.muse_spark.vision import VisionAdapter, VisionTower
 
 __all__ = [
@@ -26,6 +32,12 @@ __all__ = [
 
 # TODO: mx.contiguous of a slice fails on arrays this large; copy in chunks.
 _MAX_COPY_ELEMENTS = 1 << 31
+
+# Prefill on 2 ranks: from this many tokens (B * L), each rank finishes only its
+# half of the tokens between the collectives. MLX can pick other matmul kernels
+# for half of the rows, with other results; this depends on the shapes and the
+# chip. Muse Spark's shapes give the same results from this size (checked on M5).
+TOKEN_SPLIT_MIN_TOKENS = 512
 
 
 class MuseSparkTextModel(PipelineMixin, nn.Module):
@@ -43,6 +55,41 @@ class MuseSparkTextModel(PipelineMixin, nn.Module):
             for rope_theta, layer_type in zip(args.layer_rope_theta, args.layer_types)
         ]
         self.norm = nn.RMSNorm(args.hidden_size, eps=args.rms_norm_eps)
+
+    def _token_split_rows(self, h: mx.array, cache: list[Any]) -> int | None:
+        """The number of rows (B * L) if the token split applies to h, else None."""
+        rows = h.size // h.shape[-1]
+        layers = self.pipeline_layers
+        group = layers[0].mlp.sharding_group if layers else None
+        if (
+            rows < TOKEN_SPLIT_MIN_TOKENS
+            or group is None
+            or group.size() != 2
+            or self.pipeline_size > 1
+            # Without a cache (training), the gradients of the split are wrong.
+            or cache[0] is None
+            or not on_metal_gpu()
+        ):
+            return None
+        # The attention sums the partial products of an unquantized o_proj.
+        if not all(isinstance(l.self_attn.o_proj, ShardedToAllLinear) for l in layers):
+            return None
+        return rows
+
+    def _token_split(
+        self, h: mx.array, masks: list[Any], cache: list[Any], rows: int
+    ) -> mx.array:
+        """The layers, each rank finishing only its rows (see own_rows)."""
+        layers = self.pipeline_layers
+        group = layers[0].mlp.sharding_group
+        attn_input = layers[0].input_layernorm(h).astype(mx.bfloat16)
+        x = own_rows(h.reshape(rows, -1), group)
+        for i, (layer, mask, c) in enumerate(zip(layers, masks, cache)):
+            nxt = layers[i + 1].input_layernorm if i + 1 < len(layers) else None
+            x, attn_input = layer.split_rows(
+                x, mask=mask, cache=c, attn_input=attn_input, next_norm=nxt, rows=rows
+            )
+        return gather_own_rows(x, group, rows).reshape(h.shape)
 
     def __call__(
         self,
@@ -64,6 +111,12 @@ class MuseSparkTextModel(PipelineMixin, nn.Module):
             swa_mask = create_attention_mask(
                 h, cache[self.swa_idx], window_size=self.sliding_window
             )
+
+        rows = self._token_split_rows(h, cache)
+        if rows is not None:
+            masks = [swa_mask if l.use_sliding else fa_mask for l in layers]
+            h = self._token_split(h, masks, cache, rows)
+            return self.norm(h).astype(mx.bfloat16)
 
         rank, size = self.pipeline_rank, self.pipeline_size
         attn_input = None

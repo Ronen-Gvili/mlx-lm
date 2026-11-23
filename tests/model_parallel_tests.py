@@ -2,12 +2,21 @@
 
 import importlib
 import unittest
+from unittest.mock import patch
 
 import mlx.core as mx
+import mlx.nn as nn
 
 from mlx_lm.layers.distributed import PipelineMixin
 from mlx_lm.models import muse_spark, qwen2, qwen3_moe, qwen3_next
-from mlx_lm.models.cache import make_prompt_cache
+from mlx_lm.models.cache import (
+    BatchKVCache,
+    BatchRotatingKVCache,
+    RotatingKVCache,
+    make_prompt_cache,
+)
+from mlx_lm.models.muse_spark import layers as muse_layers
+from mlx_lm.models.muse_spark import model as muse_model
 from mlx_lm.utils import model_package, quantize_model
 
 MUSE_SPARK_OPEN = {
@@ -297,6 +306,133 @@ class TestModelParallel(unittest.TestCase):
                 model.shard()
                 for e, out in zip(expected, run()):
                     self.assertTrue(mx.allclose(e, out, rtol=1e-3, atol=1e-3))
+
+    def test_muse_spark_token_split(self):
+        # Prefill on 2 ranks: the token split gives the same logits as the
+        # stock path, at every position.
+        group = mx.distributed.init()
+        if group.size() != 2:
+            self.skipTest("Needs 2 ranks.")
+
+        def create(dtype, mode=None, **text):
+            mx.random.seed(0)
+            config = {
+                **MUSE_SPARK_OPEN,
+                "text_config": {**MUSE_SPARK_OPEN["text_config"], **text},
+            }
+            model = muse_spark.Model(muse_spark.ModelArgs.from_dict(config))
+            model.set_dtype(dtype)
+            for layer in model.layers:
+                # Random router in fp32, as in the checkpoint: with zeros every
+                # token picks the same experts.
+                shape = layer.mlp.gate.weight.shape
+                layer.mlp.gate.weight = mx.random.normal(shape) * shape[1] ** -0.5
+            if mode == "nvfp4":
+                quantize_model(model, {}, None, None, mode=mode, global_scale=True)
+            elif mode == "nvfp4 o_proj":
+                nn.quantize(
+                    model,
+                    group_size=16,
+                    bits=4,
+                    mode="nvfp4",
+                    class_predicate=lambda path, _: path.endswith("o_proj"),
+                )
+            model.shard(group)
+            mx.eval(model.parameters())
+            return model
+
+        # Chunks around TOKEN_SPLIT_MIN_TOKENS, odd chunks, decode steps past
+        # the window (the sliding caches wrap), then more chunks.
+        schedule = [2048, 1025, 512, 513, 511, 256, 255, ("d", 10), 700, 9]
+        n = sum(x for x in schedule if isinstance(x, int))
+        # The same tokens on both ranks.
+        x = mx.random.randint(0, 128, shape=(2, n), key=mx.random.key(1))
+
+        def run(model, batch=1, padding=None, schedule=schedule, tokens=x):
+            cache = make_prompt_cache(model)
+            if padding is not None:
+                cache = [
+                    (
+                        BatchRotatingKVCache(c.max_size, padding)
+                        if isinstance(c, RotatingKVCache)
+                        else BatchKVCache(padding)
+                    )
+                    for c in cache
+                ]
+            outputs, pos = [], 0
+            for item in schedule:
+                if isinstance(item, tuple):
+                    for _ in range(item[1]):
+                        y = mx.argmax(outputs[-1][:, -1:], axis=-1)
+                        outputs.append(model(y, cache=cache))
+                        mx.eval(outputs[-1])
+                    continue
+                outputs.append(model(tokens[:batch, pos : pos + item], cache=cache))
+                mx.eval(outputs[-1], [c.state for c in cache])
+                pos += item
+            return mx.concatenate(outputs, axis=1)
+
+        no_split = patch.object(muse_model, "TOKEN_SPLIT_MIN_TOKENS", 1 << 30)
+        one_call = patch.object(muse_layers, "WINDOW_QUERY_BLOCK", 1 << 30)
+
+        def check(model, split, **kwargs):
+            with no_split, one_call:
+                expected = run(model, **kwargs)
+            sum_own_rows = muse_layers.sum_own_rows
+            with patch.object(muse_layers, "sum_own_rows", wraps=sum_own_rows) as f:
+                out = run(model, **kwargs)
+            self.assertTrue(mx.array_equal(expected, out))
+            self.assertEqual(f.called, split)
+            return [c.args[0].shape[0] for c in f.call_args_list]
+
+        cases = [(dtype, None, {}) for dtype in (mx.bfloat16, mx.float32)]
+        cases += [
+            (mx.bfloat16, "nvfp4", {}),
+            # A quantized o_proj has no partial sums: no token split.
+            (mx.bfloat16, "nvfp4 o_proj", {}),
+            # The window blocks: head_dim 64 has the fused attention kernel.
+            (mx.bfloat16, None, {"head_dim": 64, "sliding_window": 64}),
+            # A router of this size gives other results for half of the rows.
+            (
+                mx.float32,
+                None,
+                {
+                    "hidden_size": 4096,
+                    "moe_hidden_size": 2048,
+                    "num_local_experts": 256,
+                },
+            ),
+        ]
+        for dtype, mode, text in cases:
+            with self.subTest(dtype=dtype, mode=mode, **text):
+                check(create(dtype, mode, **text), split=mode != "nvfp4 o_proj")
+
+        model = create(mx.bfloat16)
+        for padding in (None, [0, 37]):
+            with self.subTest(batch=2, padding=padding):
+                check(model, split=True, batch=2, padding=padding)
+
+        # The threshold counts B * L rows: decode of 601 sequences also splits.
+        y = mx.random.randint(0, 128, shape=(601, 12), key=mx.random.key(2))
+        with self.subTest(batch=601):
+            rows = check(model, True, batch=601, schedule=[12, ("d", 3)], tokens=y)
+            self.assertIn(601, rows)
+
+        # The CPU runs the stock path: some ops give other results for fewer rows.
+        old = mx.default_device()
+        try:
+            mx.set_default_device(mx.cpu)
+            with self.subTest(device=mx.cpu):
+                check(create(mx.float32), split=False)
+        finally:
+            mx.set_default_device(old)
+
+        # Without a cache (training): the stock path.
+        model = create(mx.float32)
+        with no_split, one_call:
+            expected = model(x[:1, :600])
+        with patch.object(muse_layers, "sum_own_rows", side_effect=AssertionError):
+            self.assertTrue(mx.array_equal(expected, model(x[:1, :600])))
 
     def test_pipeline_layer_assignment(self):
         def assignment(num_layers, size, split=None):
