@@ -49,12 +49,14 @@ class RMSNorm(nn.Module):
         self.group_size = group_size
 
     def __call__(self, x: mx.array) -> mx.array:
+        dtype, x = x.dtype, x.astype(mx.float32)
+        w = self.weight.astype(mx.float32)
         if self.group_size is None:
-            return mx.fast.rms_norm(x, self.weight, eps=self.eps)
+            return mx.fast.rms_norm(x, w, eps=self.eps).astype(dtype)
         shape = x.shape
         x = x.reshape(*shape[:-1], -1, self.group_size)
         x = mx.fast.rms_norm(x, None, eps=self.eps).reshape(shape)
-        return x * self.weight
+        return (x * w).astype(dtype)
 
 
 def _keep_last(x: mx.array, *, n: int, lengths: mx.array | None) -> mx.array:

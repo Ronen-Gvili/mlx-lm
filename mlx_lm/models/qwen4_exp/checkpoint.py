@@ -121,7 +121,7 @@ def sanitize(model, weights: dict[str, mx.array]) -> dict[str, mx.array]:
         if k.endswith("conv1d.weight") and v.ndim == 3 and v.shape[1] == 1:
             v = v.transpose(0, 2, 1)
         if fold and k.endswith(_FOLD_ONE):
-            v = 1.0 + v
+            v = 1.0 + v.astype(mx.float32)
         out[k] = v
 
     # Merge the checkpoint's block inject into the mix down.
