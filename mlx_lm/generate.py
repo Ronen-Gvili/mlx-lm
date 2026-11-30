@@ -202,6 +202,11 @@ def setup_arg_parser():
         help="A file containing saved KV caches to avoid recomputing them",
     )
     parser.add_argument(
+        "--eager-dispatch",
+        action="store_true",
+        help="In decode, send layer outputs to the GPU while the next layers are built",
+    )
+    parser.add_argument(
         "--quantize-activations",
         "-qa",
         action="store_true",
@@ -2153,6 +2158,7 @@ def main():
         model_config={"quantize_activations": args.quantize_activations},
         return_config=True,
         trust_remote_code=args.trust_remote_code,
+        eager_dispatch=args.eager_dispatch,
     )
     for eos_token in args.extra_eos_token:
         tokenizer.add_eos_token(eos_token)

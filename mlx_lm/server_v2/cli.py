@@ -113,6 +113,11 @@ def _parser() -> argparse.ArgumentParser:
     )
 
     parser.add_argument(
+        "--eager-dispatch",
+        action="store_true",
+        help="In decode, send layer outputs to the GPU while the next layers are built",
+    )
+    parser.add_argument(
         "--trust-remote-code",
         action="store_true",
         help="Run custom model and tokenizer code from the model repository",
@@ -297,6 +302,7 @@ def _load(
             adapter_path=args.adapter_path,
             return_config=True,
             trust_remote_code=args.trust_remote_code,
+            eager_dispatch=args.eager_dispatch,
         )
         return model, tokenizer, config, model_path
 
