@@ -5,6 +5,7 @@ import json
 import os
 import tempfile
 import unittest
+import unittest.mock
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -42,6 +43,42 @@ class TestUtils(unittest.TestCase):
         p1 = model.layers[0].mlp.up_proj.weight
         p2 = model_lazy.layers[0].mlp.up_proj.weight
         self.assertTrue(mx.allclose(p1, p2))
+
+    def test_eager_dispatch(self):
+        from mlx_lm.models import llama
+        from mlx_lm.models.cache import make_prompt_cache
+
+        args = llama.ModelArgs(
+            model_type="llama",
+            hidden_size=32,
+            num_hidden_layers=8,
+            intermediate_size=64,
+            num_attention_heads=4,
+            rms_norm_eps=1e-5,
+            vocab_size=100,
+        )
+        model = llama.Model(args)
+        x = mx.array([[1, 2, 3, 4]])
+
+        def run():
+            cache = make_prompt_cache(model)
+            return [model(x, cache=cache), model(x[:, :1], cache=cache)]
+
+        ref = run()
+        utils.enable_eager_dispatch(model)
+        eager_run = run()
+        self.assertTrue(mx.array_equal(ref[0], eager_run[0]))
+        self.assertTrue(mx.array_equal(ref[1], eager_run[1]))
+        loss = lambda m, x: m(x).sum()
+        nn.value_and_grad(model, loss)(model, x[:, :1])
+        self.assertTrue(mx.array_equal(mx.compile(model)(x[:, :1]), model(x[:, :1])))
+
+        layer = nn.Linear(8, 8)
+        layer.__class__ = utils._eager_class(nn.Linear, 2)
+        with unittest.mock.patch("mlx.core.async_eval") as send:
+            layer(mx.zeros((1, 2, 4, 8)))
+            layer(mx.zeros((1, 3, 4, 8)))
+        self.assertEqual(send.call_count, 1)
 
     def test_load_config_decodes_tagged_floats(self):
         # transformers tags non-finite floats so that config.json stays valid

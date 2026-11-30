@@ -30,6 +30,11 @@ def setup_arg_parser():
         default=DEFAULT_MODEL,
     )
     parser.add_argument(
+        "--eager-dispatch",
+        action="store_true",
+        help="In decode, send layer outputs to the GPU while the next layers are built",
+    )
+    parser.add_argument(
         "--trust-remote-code",
         action="store_true",
         help="Enable trusting remote code for tokenizer",
@@ -122,6 +127,7 @@ def main():
             adapter_path=args.adapter_path,
             tokenizer_config={"trust_remote_code": args.trust_remote_code},
             trust_remote_code=args.trust_remote_code,
+            eager_dispatch=args.eager_dispatch,
         )
 
     with ChatUI(args, rank=rank) as ui:

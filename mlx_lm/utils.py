@@ -617,6 +617,37 @@ def load_model(
     return model, config
 
 
+_EAGER_CLASSES = {}
+
+
+def _eager_class(cls: type, max_tokens: int) -> type:
+    if (cls, max_tokens) not in _EAGER_CLASSES:
+
+        def __call__(self, *args, **kwargs):
+            out = cls.__call__(self, *args, **kwargs)
+            x = args[0] if args else None
+            if (
+                isinstance(x, mx.array)
+                and x.ndim > 1
+                and x.shape[0] * x.shape[1] <= max_tokens
+            ):
+                try:
+                    mx.async_eval(out)
+                except ValueError:
+                    pass
+            return out
+
+        _EAGER_CLASSES[cls, max_tokens] = type(
+            cls.__name__, (cls,), {"__call__": __call__}
+        )
+    return _EAGER_CLASSES[cls, max_tokens]
+
+
+def enable_eager_dispatch(model: nn.Module, max_tokens: int = 32) -> None:
+    for layer in model.layers:
+        layer.__class__ = _eager_class(type(layer), max_tokens)
+
+
 def load_adapters(model: nn.Module, adapter_path: str) -> nn.Module:
     from .tuner.utils import load_adapters as _load_adapters
 
@@ -667,6 +698,7 @@ def load(
     return_config: bool = False,
     revision: Optional[str] = None,
     trust_remote_code: bool = False,
+    eager_dispatch: bool = False,
 ) -> Union[
     Tuple[nn.Module, TokenizerWrapper],
     Tuple[nn.Module, TokenizerWrapper, Dict[str, Any]],
@@ -690,6 +722,8 @@ def load(
         trust_remote_code (bool): If ``True``, allow loading models that require
             executing a custom Python file specified in their config.
             Default: ``False``.
+        eager_dispatch (bool): If ``True``, decode sends layer outputs to the GPU
+            while the next layers are built. Default: ``False``.
     Returns:
         Union[Tuple[nn.Module, TokenizerWrapper], Tuple[nn.Module, TokenizerWrapper, Dict[str, Any]]]:
             A tuple containing the loaded model, tokenizer and, if requested, the model config.
@@ -709,6 +743,8 @@ def load(
     if adapter_path is not None:
         model = load_adapters(model, adapter_path)
         model.eval()
+    if eager_dispatch:
+        enable_eager_dispatch(model)
     tokenizer = load_tokenizer(
         model_path, tokenizer_config, eos_token_ids=config.get("eos_token_id", None)
     )

@@ -454,6 +454,7 @@ class ModelProvider:
                 tokenizer_config=self._tokenizer_config,
                 return_config=True,
                 trust_remote_code=self.cli_args.trust_remote_code,
+                eager_dispatch=self.cli_args.eager_dispatch,
             )
 
         # Use the default chat template if needed
@@ -1949,6 +1950,11 @@ def main():
         type=int,
         help="Number of tokens to draft when using speculative decoding.",
         default=3,
+    )
+    parser.add_argument(
+        "--eager-dispatch",
+        action="store_true",
+        help="In decode, send layer outputs to the GPU while the next layers are built",
     )
     parser.add_argument(
         "--trust-remote-code",
