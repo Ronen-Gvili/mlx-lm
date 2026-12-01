@@ -64,14 +64,19 @@ class TestUtils(unittest.TestCase):
             cache = make_prompt_cache(model)
             return [model(x, cache=cache), model(x[:, :1], cache=cache)]
 
+        loss = lambda m, x: m(x).sum()
         ref = run()
+        ref_out = model(x[:, :1])
+        ref_loss, ref_grads = nn.value_and_grad(model, loss)(model, x[:, :1])
         utils.enable_eager_dispatch(model)
         eager_run = run()
         self.assertTrue(mx.array_equal(ref[0], eager_run[0]))
         self.assertTrue(mx.array_equal(ref[1], eager_run[1]))
-        loss = lambda m, x: m(x).sum()
-        nn.value_and_grad(model, loss)(model, x[:, :1])
-        self.assertTrue(mx.array_equal(mx.compile(model)(x[:, :1]), model(x[:, :1])))
+        eager_loss, eager_grads = nn.value_and_grad(model, loss)(model, x[:, :1])
+        self.assertTrue(mx.array_equal(ref_loss, eager_loss))
+        flat = lambda g: mx.concatenate([v.flatten() for _, v in tree_flatten(g)])
+        self.assertTrue(mx.array_equal(flat(ref_grads), flat(eager_grads)))
+        self.assertTrue(mx.array_equal(mx.compile(model)(x[:, :1]), ref_out))
 
         layer = nn.Linear(8, 8)
         layer.__class__ = utils._eager_class(nn.Linear, 2)
