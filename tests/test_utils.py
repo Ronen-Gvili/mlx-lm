@@ -65,25 +65,41 @@ class TestUtils(unittest.TestCase):
             return [model(x, cache=cache), model(x[:, :1], cache=cache)]
 
         loss = lambda m, x: m(x).sum()
+
+        # Running with eager dispatch off - reference.
         ref = run()
         ref_out = model(x[:, :1])
         ref_loss, ref_grads = nn.value_and_grad(model, loss)(model, x[:, :1])
+
+        # Running with eager dispatch on.
         utils.enable_eager_dispatch(model)
         eager_run = run()
+
+        # 1. Comparing the reference output to the eager dispatch on output.
         self.assertTrue(mx.array_equal(ref[0], eager_run[0]))
         self.assertTrue(mx.array_equal(ref[1], eager_run[1]))
+
+        # 2. Verifying the training skips the eager dispatch and is not impacted.
         eager_loss, eager_grads = nn.value_and_grad(model, loss)(model, x[:, :1])
         self.assertTrue(mx.array_equal(ref_loss, eager_loss))
         flat = lambda g: mx.concatenate([v.flatten() for _, v in tree_flatten(g)])
         self.assertTrue(mx.array_equal(flat(ref_grads), flat(eager_grads)))
+
+        # 3. mx.compile gives the same output with and without eager dispatch.
         self.assertTrue(mx.array_equal(mx.compile(model)(x[:, :1]), ref_out))
 
+        # 4. Testing the eager dispatch token limit.
         layer = nn.Linear(8, 8)
-        layer.__class__ = utils._eager_class(nn.Linear, 2)
+        layer.__class__ = utils._eager_class(nn.Linear, 32)
         with unittest.mock.patch("mlx.core.async_eval") as send:
-            layer(mx.zeros((1, 2, 4, 8)))
-            layer(mx.zeros((1, 3, 4, 8)))
-        self.assertEqual(send.call_count, 1)
+            # B x L = 1 x 32 = 32 tokens, at the limit (32), so we expect it to send.
+            layer(mx.zeros((1, 32, 4, 8)))
+            self.assertEqual(send.call_count, 1)
+
+            # B x L = 1 x 33 = 33 tokens, above the limit (32), so we expect no send.
+            send.reset_mock()
+            layer(mx.zeros((1, 33, 4, 8)))
+            self.assertEqual(send.call_count, 0)
 
     def test_load_config_decodes_tagged_floats(self):
         # transformers tags non-finite floats so that config.json stays valid
