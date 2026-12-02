@@ -90,7 +90,7 @@ class TestUtils(unittest.TestCase):
 
         # 4. Testing the eager dispatch token limit.
         layer = nn.Linear(8, 8)
-        layer.__class__ = utils._eager_class(nn.Linear, 32)
+        layer.__class__ = utils._eager_class(nn.Linear, max_tokens=32)
         with unittest.mock.patch("mlx.core.async_eval") as send:
             # B x L = 1 x 32 = 32 tokens, at the limit (32), so we expect it to send.
             layer(mx.zeros((1, 32, 4, 8)))
