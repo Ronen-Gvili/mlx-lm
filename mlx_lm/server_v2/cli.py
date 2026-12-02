@@ -115,7 +115,7 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--eager-dispatch",
         action="store_true",
-        help="In decode, send layer outputs to the GPU while the next layers are built",
+        help=utils.EAGER_DISPATCH_HELP,
     )
     parser.add_argument(
         "--trust-remote-code",
@@ -313,6 +313,7 @@ def _load(
         return_config=True,
         tokenizer_config=tokenizer_config,
         trust_remote_code=args.trust_remote_code,
+        eager_dispatch=args.eager_dispatch,
     )
     # The rank downloads only its weights; the configs are all there.
     model_path = utils._download(args.model, allow_patterns=["*.json"])

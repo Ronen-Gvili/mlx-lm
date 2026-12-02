@@ -8,7 +8,7 @@ from .cli_ui import ChatUI
 from .generate import stream_generate
 from .models.cache import make_prompt_cache
 from .sample_utils import make_sampler
-from .utils import load, sharded_load
+from .utils import EAGER_DISPATCH_HELP, load, sharded_load
 
 DEFAULT_TEMP = 0.0
 DEFAULT_TOP_P = 1.0
@@ -32,7 +32,7 @@ def setup_arg_parser():
     parser.add_argument(
         "--eager-dispatch",
         action="store_true",
-        help="In decode, send layer outputs to the GPU while the next layers are built",
+        help=EAGER_DISPATCH_HELP,
     )
     parser.add_argument(
         "--trust-remote-code",
@@ -120,6 +120,7 @@ def main():
             pipeline_group,
             tensor_group,
             trust_remote_code=args.trust_remote_code,
+            eager_dispatch=args.eager_dispatch,
         )
     else:
         model, tokenizer = load(

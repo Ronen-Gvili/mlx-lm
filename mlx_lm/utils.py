@@ -617,6 +617,13 @@ def load_model(
     return model, config
 
 
+# Steps of this many tokens (B x L) or fewer send each layer early: decode,
+# speculative verify steps and small batches.
+EAGER_DISPATCH_MAX_TOKENS = 32
+EAGER_DISPATCH_HELP = (
+    "Send each layer's output to the GPU early in steps of "
+    f"{EAGER_DISPATCH_MAX_TOKENS} tokens or fewer (decode)."
+)
 _EAGER_CLASSES = {}
 
 
@@ -634,6 +641,7 @@ def _eager_class(cls: type, max_tokens: int) -> type:
                 try:
                     mx.async_eval(out)
                 except ValueError:
+                    # mx.compile, grad and vmap do not allow async_eval: skip the send.
                     pass
             return out
 
@@ -643,7 +651,14 @@ def _eager_class(cls: type, max_tokens: int) -> type:
     return _EAGER_CLASSES[cls, max_tokens]
 
 
-def enable_eager_dispatch(model: nn.Module, max_tokens: int = 32) -> None:
+def enable_eager_dispatch(
+    model: nn.Module, max_tokens: int = EAGER_DISPATCH_MAX_TOKENS
+) -> None:
+    """Send each layer's output to the GPU as soon as the layer is built.
+
+    Only steps of ``max_tokens`` tokens or fewer (B x L) send: decode,
+    speculative verify steps and small batches; prefill runs as before.
+    """
     for layer in model.layers:
         layer.__class__ = _eager_class(type(layer), max_tokens)
 
@@ -722,8 +737,9 @@ def load(
         trust_remote_code (bool): If ``True``, allow loading models that require
             executing a custom Python file specified in their config.
             Default: ``False``.
-        eager_dispatch (bool): If ``True``, decode sends layer outputs to the GPU
-            while the next layers are built. Default: ``False``.
+        eager_dispatch (bool): If ``True``, steps of ``EAGER_DISPATCH_MAX_TOKENS``
+            tokens or fewer (decode) send layer outputs to the GPU while the next
+            layers are built. Default: ``False``.
     Returns:
         Union[Tuple[nn.Module, TokenizerWrapper], Tuple[nn.Module, TokenizerWrapper, Dict[str, Any]]]:
             A tuple containing the loaded model, tokenizer and, if requested, the model config.
@@ -763,6 +779,7 @@ def sharded_load(
     *,
     tokenizer_config: Optional[Dict[str, Any]] = None,
     trust_remote_code: bool = False,
+    eager_dispatch: bool = False,
 ):
     # Get model path with everything but weight safetensors
     model_path = _download(
@@ -859,6 +876,8 @@ def sharded_load(
 
     # Synchronize processes to avoid timeout
     mx.eval(mx.distributed.all_sum(mx.array(1.0), stream=mx.cpu))
+    if eager_dispatch:
+        enable_eager_dispatch(model)
     if return_config:
         return model, tokenizer, config
     else:

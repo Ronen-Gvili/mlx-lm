@@ -48,6 +48,7 @@ from .models.cache import LRUPromptCache, make_prompt_cache
 from .processors import load_processor
 from .sample_utils import make_logits_processors, make_sampler
 from .utils import (
+    EAGER_DISPATCH_HELP,
     _parse_size,
     load,
     maybe_set_recommended_wired_limit,
@@ -446,6 +447,7 @@ class ModelProvider:
                 return_config=True,
                 tokenizer_config=self._tokenizer_config,
                 trust_remote_code=self.cli_args.trust_remote_code,
+                eager_dispatch=self.cli_args.eager_dispatch,
             )
         else:
             model, tokenizer, config = load(
@@ -1954,7 +1956,7 @@ def main():
     parser.add_argument(
         "--eager-dispatch",
         action="store_true",
-        help="In decode, send layer outputs to the GPU while the next layers are built",
+        help=EAGER_DISPATCH_HELP,
     )
     parser.add_argument(
         "--trust-remote-code",

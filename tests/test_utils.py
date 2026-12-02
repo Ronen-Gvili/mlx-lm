@@ -45,6 +45,8 @@ class TestUtils(unittest.TestCase):
         self.assertTrue(mx.allclose(p1, p2))
 
     def test_eager_dispatch(self):
+        import importlib
+
         from mlx_lm.models import llama
         from mlx_lm.models.cache import make_prompt_cache
 
@@ -100,6 +102,22 @@ class TestUtils(unittest.TestCase):
             send.reset_mock()
             layer(mx.zeros((1, 33, 4, 8)))
             self.assertEqual(send.call_count, 0)
+
+        # 5. In a 1-token step of the model, each layer sends once.
+        with unittest.mock.patch("mlx.core.async_eval") as send:
+            model(x[:, :1])
+            self.assertEqual(send.call_count, len(model.layers))
+
+        # 6. load(..., eager_dispatch=True) wraps a real model: one send per layer.
+        hf_model, _ = utils.load(HF_MODEL_PATH, eager_dispatch=True)
+        with unittest.mock.patch("mlx.core.async_eval") as send:
+            hf_model(mx.array([[1]]))
+            self.assertEqual(send.call_count, len(hf_model.layers))
+
+        # 7. The benchmark, chat and generate parsers accept --eager-dispatch.
+        for name in ("benchmark", "chat", "generate"):
+            parser = importlib.import_module(f"mlx_lm.{name}").setup_arg_parser()
+            self.assertTrue(parser.parse_args(["--eager-dispatch"]).eager_dispatch)
 
     def test_load_config_decodes_tagged_floats(self):
         # transformers tags non-finite floats so that config.json stays valid

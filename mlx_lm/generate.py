@@ -41,6 +41,7 @@ from .processors import load_processor
 from .sample_utils import LogitsProcessor, Sampler, greedy_sampler, make_sampler
 from .tokenizer_utils import TokenizerWrapper
 from .utils import (
+    EAGER_DISPATCH_HELP,
     does_model_support_input_embeddings,
     load,
     maybe_set_recommended_wired_limit,
@@ -204,7 +205,7 @@ def setup_arg_parser():
     parser.add_argument(
         "--eager-dispatch",
         action="store_true",
-        help="In decode, send layer outputs to the GPU while the next layers are built",
+        help=EAGER_DISPATCH_HELP,
     )
     parser.add_argument(
         "--quantize-activations",
