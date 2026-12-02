@@ -990,6 +990,7 @@ class TestModelSwapClearsCache(unittest.TestCase):
             adapter_path=None,
             chat_template=None,
             draft_model=None,
+            eager_dispatch=False,
             model="model-a",
             pipeline=False,
             trust_remote_code=False,
