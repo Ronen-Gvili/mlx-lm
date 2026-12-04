@@ -31,7 +31,9 @@ def setup_arg_parser():
     )
     parser.add_argument(
         "--eager-dispatch",
-        action="store_true",
+        nargs="?",
+        const="on",
+        choices=("on", "wait"),
         help=EAGER_DISPATCH_HELP,
     )
     parser.add_argument(

@@ -108,6 +108,15 @@ class TestUtils(unittest.TestCase):
             model(x[:, :1])
             self.assertEqual(send.call_count, len(model.layers))
 
+        # 8. With wait, a layer waits for its own output of the step before.
+        waiting = llama.Model(args)
+        utils.enable_eager_dispatch(waiting, wait=True)
+        with unittest.mock.patch("mlx.core.eval") as wait:
+            waiting(x[:, :1])
+            self.assertEqual(wait.call_count, 0)
+            waiting(x[:, :1])
+            self.assertEqual(wait.call_count, len(waiting.layers))
+
         # 6. load(..., eager_dispatch=True) wraps a real model: one send per layer.
         hf_model, _ = utils.load(HF_MODEL_PATH, eager_dispatch=True)
         with unittest.mock.patch("mlx.core.async_eval") as send:
@@ -117,7 +126,10 @@ class TestUtils(unittest.TestCase):
         # 7. The benchmark, chat and generate parsers accept --eager-dispatch.
         for name in ("benchmark", "chat", "generate"):
             parser = importlib.import_module(f"mlx_lm.{name}").setup_arg_parser()
-            self.assertTrue(parser.parse_args(["--eager-dispatch"]).eager_dispatch)
+            on = parser.parse_args(["--eager-dispatch"])
+            self.assertEqual(on.eager_dispatch, "on")
+            wait = parser.parse_args(["--eager-dispatch", "wait"])
+            self.assertEqual(wait.eager_dispatch, "wait")
 
     def test_load_config_decodes_tagged_floats(self):
         # transformers tags non-finite floats so that config.json stays valid

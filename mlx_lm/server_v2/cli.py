@@ -114,7 +114,9 @@ def _parser() -> argparse.ArgumentParser:
 
     parser.add_argument(
         "--eager-dispatch",
-        action="store_true",
+        nargs="?",
+        const="on",
+        choices=("on", "wait"),
         help=utils.EAGER_DISPATCH_HELP,
     )
     parser.add_argument(
